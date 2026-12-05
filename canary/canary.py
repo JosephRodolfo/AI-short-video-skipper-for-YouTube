@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Scheduled live canary for the AI Label Detector for YouTube extension.
+
+The workflow builds the extension, installs it into a real Firefox, opens a
+curated Short that YouTube labels "Made with AI", and checks that the extension
+actually advances the feed and shows the watch-page banner.
+
+Exit codes:
+  0  healthy
+  1  extension or harness failure
+  2  no curated test video shows the label any more (test data is stale)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from selenium import webdriver
+from selenium.webdriver.firefox.options import Options
+from selenium.webdriver.firefox.service import Service
+
+HERE = Path(__file__).resolve().parent
+ARTIFACTS = HERE / "artifacts"
+VIDEOS_FILE = HERE / "videos.json"
+
+SHORTS_CONTAINER = "#shorts-container"
+
+# External URLs are scraped out of the packaged extension, so a link that ships
+# dead (a moved help page, a typo) is caught by the same scheduled run.
+LINK_RE = re.compile(r"https?://[^\s\"'<>)]+")
+LINK_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+)
+# Namespaces and XML schemas are documentation, not clickable links.
+LINK_HOSTS_IGNORED = ("w3.org",)
+
+# True when a visible AI-label candidate exists inside the Shorts viewport.
+# Independent of the extension's own selectors: aria-label, the disclosure link,
+# or the visible "Made with AI" / "AI" text.
+VISIBLE_LABEL_JS = """
+const c = document.querySelector('#shorts-container');
+if (!c) return false;
+const cr = c.getBoundingClientRect();
+const isLabel = (el) => {
+  const a = el.getAttribute('aria-label') || '';
+  const h = el.getAttribute('href') || '';
+  const t = (el.textContent || '').trim();
+  if (/(made with ai|altered or synthetic|synthetic content)/i.test(a)) return true;
+  if (h.includes('youtube/answer/15447836')) return true;
+  if (/^made with ai$/i.test(t)) return true;
+  if (/^ai$/i.test(t) && el.closest('button, [role="button"]')) return true;
+  return false;
+};
+const candidates = [
+  ...c.querySelectorAll('[aria-label], a[href]'),
+  ...c.querySelectorAll('span, div'),
+];
+return candidates.some((el) => {
+  if (!isLabel(el)) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && r.top >= cr.top - 8 && r.bottom <= cr.bottom + 8;
+});
+"""
+
+SNAPSHOT_JS = """
+const c = document.querySelector('#shorts-container');
+const sr = document.getElementById('ytai-detector-host')?.shadowRoot;
+const toast = sr && sr.querySelector('.ytai-toast');
+return {
+  scrollTop: c ? c.scrollTop : -1,
+  url: location.href,
+  toast: !!(toast && !toast.hidden),
+  host: !!sr
+};
+"""
+
+WATCH_LABEL_JS = """
+const scope = document.querySelector('ytd-watch-metadata') || document.body;
+if (!scope) return false;
+return [...scope.querySelectorAll('[aria-label], a[href]')].some((el) => {
+  const a = el.getAttribute('aria-label') || '';
+  const h = el.getAttribute('href') || '';
+  return /(made with ai|altered or synthetic|synthetic content)/i.test(a) ||
+         h.includes('youtube/answer/15447836');
+});
+"""
+
+BANNER_JS = """
+const sr = document.getElementById('ytai-detector-host')?.shadowRoot;
+if (!sr) return false;
+const b = sr.querySelector('.ytai-banner');
+return !!(b && !b.hidden);
+"""
+
+
+class Failure(Exception):
+    def __init__(self, stage: str, message: str, exit_code: int = 1):
+        super().__init__(message)
+        self.stage = stage
+        self.message = message
+        self.exit_code = exit_code
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def build_driver(headless: bool) -> webdriver.Firefox:
+    options = Options()
+    binary = os.environ.get("FIREFOX_PATH")
+    if binary:
+        options.binary_location = binary
+    if headless:
+        options.add_argument("-headless")
+
+    prefs = {
+        "intl.accept_languages": "en-US, en",
+        "browser.shell.checkDefaultBrowser": False,
+        "datareporting.policy.dataSubmissionEnabled": False,
+        "toolkit.telemetry.enabled": False,
+        "media.autoplay.default": 0,
+        "media.autoplay.blocking_policy": 0,
+    }
+    for key, value in prefs.items():
+        options.set_preference(key, value)
+
+    gecko = os.environ.get("GECKODRIVER") or None
+    if gecko and not os.path.exists(gecko):
+        gecko = shutil.which(gecko) or None
+    service = Service(executable_path=gecko) if gecko else Service()
+    return webdriver.Firefox(options=options, service=service)
+
+
+def wait_js(driver, script: str, timeout: float, args=(), poll: float = 0.25):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = driver.execute_script(script, *args)
+            if last:
+                return last
+        except Exception:
+            last = None
+        time.sleep(poll)
+    return last
+
+
+def load_videos() -> list[dict]:
+    data = json.loads(VIDEOS_FILE.read_text(encoding="utf-8"))
+    videos = data.get("videos", []) if isinstance(data, dict) else data
+    return [v for v in videos if isinstance(v, dict) and v.get("id")]
+
+
+def extract_links(zip_path: Path) -> list[dict]:
+    """Collect the external links that actually ship in the built extension."""
+    found: dict[str, set[str]] = {}
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            for name in archive.namelist():
+                if not name.endswith((".js", ".html")):
+                    continue
+                try:
+                    text = archive.read(name).decode("utf-8", "replace")
+                except Exception:
+                    continue
+                for raw in LINK_RE.findall(text):
+                    url = raw.rstrip(".,;:)'\"")
+                    host = urllib.parse.urlsplit(url).hostname or ""
+                    if not host or host.endswith(LINK_HOSTS_IGNORED):
+                        continue
+                    found.setdefault(url, set()).add(name)
+    except Exception as exc:  # noqa: BLE001 - a scan failure must not hide the rest
+        print(f"[canary] could not scan {zip_path}: {exc}", flush=True)
+        return []
+    return [
+        {"url": url, "sources": sorted(sources)}
+        for url, sources in sorted(found.items())
+    ]
+
+
+def check_link(url: str, timeout: float = 10.0) -> tuple[str, str]:
+    """Return (state, detail); state is 'ok', 'broken' or 'blocked'."""
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": LINK_UA, "Accept": "text/html,application/xhtml+xml"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return "ok", f"HTTP {response.status}"
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 410):
+            return "broken", f"HTTP {exc.code}"
+        if exc.code in (401, 403, 429):
+            # Bot protection; not proof that the page moved.
+            return "blocked", f"HTTP {exc.code} (bot protection?)"
+        return "broken", f"HTTP {exc.code}"
+    except Exception as exc:  # noqa: BLE001 - DNS/TLS/timeouts all count as broken
+        return "broken", f"{type(exc).__name__}: {exc}"
+
+
+def check_links(links: list[dict], timeout: float = 10.0, attempts: int = 2) -> dict:
+    report: dict = {"checked": len(links), "ok": [], "broken": [], "blocked": []}
+    for link in links:
+        state, detail = "broken", "not checked"
+        for attempt in range(attempts):
+            state, detail = check_link(link["url"], timeout)
+            if state != "broken" or attempt == attempts - 1:
+                break
+            time.sleep(1.5)
+        bucket = state if state in ("ok", "blocked") else "broken"
+        report[bucket].append(
+            {"url": link["url"], "sources": link["sources"], "detail": detail}
+        )
+    return report
+
+
+def dump_artifacts(driver) -> None:
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    try:
+        driver.save_screenshot(str(ARTIFACTS / "failure.png"))
+    except Exception:
+        pass
+    try:
+        html = driver.page_source or ""
+        (ARTIFACTS / "failure-page.html").write_text(html[:2_000_000], encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        dom = driver.execute_script(
+            """
+            const c = document.querySelector('#shorts-container');
+            const w = document.querySelector('ytd-watch-metadata');
+            return (c ? c.outerHTML : '') + '\\n\\n<!-- watch metadata -->\\n' + (w ? w.outerHTML : '');
+            """
+        )
+        (ARTIFACTS / "failure-dom.html").write_text((dom or "")[:500_000], encoding="utf-8")
+    except Exception:
+        pass
+
+
+def write_summary(result: dict) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    icon = "✅" if result.get("ok") else "❌"
+    lines = [
+        f"## Canary {icon}",
+        "",
+        f"- Result: **{'pass' if result.get('ok') else 'fail'}**",
+        f"- Firefox: `{result.get('firefox') or 'unknown'}`",
+        f"- Test video: `{result.get('videoId') or 'n/a'}`",
+    ]
+    if result.get("stage"):
+        lines.append(f"- Stage: `{result['stage']}`")
+    if result.get("message"):
+        lines.append(f"- Detail: {result['message']}")
+    if result.get("watch"):
+        lines.append(f"- Watch page: {result['watch']}")
+    links = result.get("links") or {}
+    if links:
+        broken = links.get("broken") or []
+        blocked = links.get("blocked") or []
+        lines.append(
+            f"- Links: {len(links.get('ok') or [])} ok, {len(broken)} dead, "
+            f"{len(blocked)} blocked"
+        )
+        for item in broken:
+            lines.append(f"  - DEAD `{item['url']}` — {item['detail']}")
+    try:
+        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def run(
+    zip_path: Path, timeout: float, headless: bool, skip_links: bool = False
+) -> tuple[dict, int]:
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    result: dict = {"ok": False, "when": now(), "firefox": None, "videoId": None}
+    videos = load_videos()
+    if not videos:
+        raise Failure("test-data", "canary/videos.json has no usable entries", exit_code=2)
+
+    # Cheap, browser-free check so a dead help link is reported alongside any
+    # other failure (and on its own when everything else passes).
+    if not skip_links:
+        result["links"] = check_links(extract_links(zip_path))
+        print(
+            f"[canary] links: {len(result['links']['ok'])} ok, "
+            f"{len(result['links']['broken'])} dead, "
+            f"{len(result['links']['blocked'])} blocked",
+            flush=True,
+        )
+
+    driver = build_driver(headless)
+    try:
+        result["firefox"] = driver.capabilities.get("browserVersion")
+        driver.set_window_size(1280, 900)
+        if hasattr(driver, "install_web_extension"):
+            try:
+                driver.install_web_extension(str(zip_path), permanent=False)
+            except Exception:
+                driver.install_addon(str(zip_path), temporary=True)
+        else:  # older Selenium
+            driver.install_addon(str(zip_path), temporary=True)
+
+        # Best-effort consent/region stabilization, then each curated video.
+        driver.get("https://www.youtube.com/?hl=en&gl=US")
+        for name, value in (("CONSENT", "YES+1"), ("SOCS", "CAI")):
+            try:
+                driver.add_cookie({"name": name, "value": value, "domain": ".youtube.com"})
+            except Exception:
+                pass
+
+        short_id = None
+        stale_reasons: list[str] = []
+        for video in videos:
+            vid = video["id"]
+            print(f"[canary] trying {vid}", flush=True)
+            driver.get(f"https://www.youtube.com/shorts/{vid}?hl=en&gl=US")
+            if not wait_js(driver, f"return !!document.querySelector('{SHORTS_CONTAINER}')", timeout):
+                stale_reasons.append(f"{vid}: no #shorts-container")
+                continue
+
+            # Let the initial snap settle, then watch for either the label or the
+            # extension acting on it. The extension may skip before the badge can
+            # be inspected, so an observed effect counts as success.
+            time.sleep(1.0)
+            baseline = driver.execute_script(SNAPSHOT_JS)
+            deadline = time.time() + timeout
+            saw_label = False
+            effect = False
+            while time.time() < deadline:
+                snap = driver.execute_script(SNAPSHOT_JS)
+                if (
+                    snap["url"] != baseline["url"]
+                    or snap["toast"]
+                    or abs(snap["scrollTop"] - baseline["scrollTop"]) > 50
+                ):
+                    effect = True
+                    break
+                if driver.execute_script(VISIBLE_LABEL_JS):
+                    saw_label = True
+                time.sleep(0.5)
+
+            if effect:
+                short_id = vid
+                result["videoId"] = vid
+                print(f"[canary] skip worked for {vid}", flush=True)
+                break
+            if saw_label:
+                raise Failure(
+                    "shorts-skip",
+                    f"AI label was present but the feed did not advance for {vid}",
+                )
+            stale_reasons.append(f"{vid}: no visible AI label within {timeout:.0f}s")
+
+        if not short_id:
+            raise Failure(
+                "test-data",
+                "No curated video shows the AI label any more; update canary/videos.json "
+                f"({'; '.join(stale_reasons[:3])})",
+                exit_code=2,
+            )
+
+        # Watch page: the warning banner must appear.
+        driver.get(f"https://www.youtube.com/watch?v={short_id}&hl=en&gl=US")
+        wait_js(driver, "return !!document.querySelector('ytd-watch-metadata')", min(timeout, 15))
+        if wait_js(driver, BANNER_JS, timeout):
+            result["watch"] = "banner shown"
+        elif driver.execute_script(WATCH_LABEL_JS):
+            raise Failure(
+                "watch-banner",
+                "Watch page has the AI label but the warning banner did not appear",
+            )
+        else:
+            result["watch"] = "skipped: watch page did not expose the label"
+
+        broken = (result.get("links") or {}).get("broken") or []
+        if broken:
+            listing = "; ".join(f"{b['url']} ({b['detail']})" for b in broken[:5])
+            raise Failure("links", f"Extension links are dead: {listing}")
+
+        result["ok"] = True
+        return result, 0
+
+    except Failure as exc:
+        result.update({"ok": False, "stage": exc.stage, "message": exc.message})
+        dump_artifacts(driver)
+        return result, exc.exit_code
+    except Exception as exc:  # noqa: BLE001 - report harness failures too
+        result.update(
+            {"ok": False, "stage": "harness", "message": f"{type(exc).__name__}: {exc}"}
+        )
+        dump_artifacts(driver)
+        return result, 1
+    finally:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+        (ARTIFACTS / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        write_summary(result)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("zip", type=Path, help="Path to the built extension zip")
+    parser.add_argument("--timeout", type=float, default=20.0, help="Seconds to wait per check")
+    parser.add_argument("--headless", action="store_true", help="Run Firefox headless")
+    parser.add_argument(
+        "--skip-links",
+        action="store_true",
+        help="Do not probe the external links shipped in the extension",
+    )
+    args = parser.parse_args(argv)
+
+    if not args.zip.exists():
+        print(f"[canary] extension zip not found: {args.zip}", file=sys.stderr)
+        return 1
+
+    result, code = run(args.zip.resolve(), args.timeout, args.headless, args.skip_links)
+    print(json.dumps(result, indent=2), flush=True)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

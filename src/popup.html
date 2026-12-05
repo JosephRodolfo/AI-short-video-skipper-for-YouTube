@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>AI Label Detector for YouTube</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <img class="logo" src="../icons/icon-48.png" alt="" width="36" height="36" />
+      <div>
+        <h1>AI Label Detector</h1>
+        <p>for YouTube · unofficial</p>
+      </div>
+    </header>
+
+    <section id="status" class="status" data-state="unknown">
+      <span class="dot" aria-hidden="true"></span>
+      <div class="status-body">
+        <p id="status-title" class="status-title">Checking this tab…</p>
+        <p id="status-text" class="status-text"></p>
+      </div>
+    </section>
+
+    <section class="options">
+      <label class="option">
+        <input type="checkbox" id="auto-skip" />
+        <span class="switch" aria-hidden="true"></span>
+        <span class="option-body">
+          <span class="option-title">Auto-skip AI-labeled Shorts</span>
+          <span class="option-desc">Scroll straight past them, like an ad-blocker.</span>
+        </span>
+      </label>
+
+      <label class="option">
+        <input type="checkbox" id="warn-watch" />
+        <span class="switch" aria-hidden="true"></span>
+        <span class="option-body">
+          <span class="option-title">Warn on regular videos</span>
+          <span class="option-desc">Show a banner on watch pages labeled “Made with AI”.</span>
+        </span>
+      </label>
+    </section>
+
+    <div class="counter-row">
+      <p id="counter" class="counter" hidden></p>
+      <button id="clear-history" class="link-button" type="button" hidden>Clear history</button>
+    </div>
+
+    <footer class="footer">
+      <a href="https://support.google.com/youtube/answer/15447836" target="_blank" rel="noopener noreferrer">
+        How YouTube labels AI content
+      </a>
+      <p class="disclaimer">Unofficial · not affiliated with YouTube or Google.</p>
+    </footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

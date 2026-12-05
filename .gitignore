@@ -1,0 +1,6 @@
+web-ext-artifacts/
+dist/
+canary/artifacts/
+canary/fix-output/
+*.xpi
+.DS_Store

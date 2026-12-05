@@ -1,0 +1,11 @@
+{
+  "updated": "2026-12-05",
+  "notes": "Curated Shorts that YouTube publicly labels 'Made with AI'. Verify manually before adding; the canary treats a missing label as stale test data, not an extension bug.",
+  "videos": [
+    {
+      "id": "dhZYM1QC_m4",
+      "note": "RANKING RELATABLE AI DOG MOMENTS - labeled 'Made with AI' (verified 2026-12-05)",
+      "verified": "2026-12-05"
+    }
+  ]
+}

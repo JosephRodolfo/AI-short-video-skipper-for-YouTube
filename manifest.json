@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "AI Label Detector for YouTube",
+  "version": "1.0.0",
+  "description": "Unofficial. Finds YouTube's \"Made with AI\" label on Shorts and videos; AI-labeled Shorts are skipped automatically.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "youtube-ai-label-detector@josephrodolfo.dev",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": ["storage", "activeTab"],
+  "content_scripts": [
+    {
+      "matches": ["*://www.youtube.com/*", "*://youtube.com/*"],
+      "js": [
+        "src/core.js",
+        "src/youtube.js",
+        "src/widget.js",
+        "src/content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "AI Label Detector for YouTube",
+    "default_popup": "src/popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+    }
+  }
+}

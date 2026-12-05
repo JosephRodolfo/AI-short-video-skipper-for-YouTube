@@ -1,0 +1,94 @@
+name: canary-fix
+
+# Manual AI repair. This workflow NEVER runs on a schedule or on failure.
+# You start it from Actions -> canary-fix -> Run workflow after reading a
+# canary issue. It asks a DeepSeek-compatible chat API for a minimal patch,
+# validates it, and opens a DRAFT pull request for human review.
+#
+# Required repository secret:
+#   DEEPSEEK_API_KEY   - API key for the DeepSeek-compatible endpoint
+# Optional:
+#   CANARY_FIX_TOKEN   - fine-grained PAT (Actions: read, Contents RW,
+#                        Pull requests RW, Issues RW). Needed if you want the
+#                        created PR to trigger other workflows; the default
+#                        GITHUB_TOKEN's events do not.
+#   DEEPSEEK_BASE_URL  - repository variable, default https://api.deepseek.com
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Failed canary run ID (from the issue / Actions URL)"
+        required: true
+      issue:
+        description: "Canary issue number to comment on (optional)"
+        required: false
+      model:
+        description: "Model name"
+        default: "deepseek-chat"
+        required: false
+      dry_run:
+        description: "Validate the proposal without pushing or opening a PR"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: read
+
+concurrency:
+  group: canary-fix-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.CANARY_FIX_TOKEN || github.token }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download canary artifacts
+        env:
+          GH_TOKEN: ${{ secrets.CANARY_FIX_TOKEN || github.token }}
+        run: |
+          mkdir -p canary/artifacts
+          gh run download "${{ inputs.run_id }}" --name canary-artifacts --dir canary/artifacts
+
+      - name: Ask the model for a patch
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DEEPSEEK_BASE_URL: ${{ vars.DEEPSEEK_BASE_URL }}
+          GH_TOKEN: ${{ secrets.CANARY_FIX_TOKEN || github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_ID: ${{ inputs.run_id }}
+          ISSUE: ${{ inputs.issue }}
+          MODEL: ${{ inputs.model }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(--run-id "$RUN_ID" --model "${MODEL:-deepseek-chat}")
+          if [ -n "${ISSUE:-}" ]; then
+            args+=(--issue "$ISSUE")
+          fi
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 canary/fix.py "${args[@]}"
+
+      - name: Upload proposal
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-fix-proposal-${{ inputs.run_id }}
+          path: canary/fix-output
+          if-no-files-found: ignore
+          retention-days: 14

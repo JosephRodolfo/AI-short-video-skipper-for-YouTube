@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Unit tests
+        run: node --test tests/
+
+      - name: Syntax check
+        run: |
+          node --check src/core.js
+          node --check src/youtube.js
+          node --check src/widget.js
+          node --check src/content.js
+
+      - name: Extension lint
+        run: npx --yes web-ext@latest lint
+
+      - name: Package
+        run: npx --yes web-ext@latest build --overwrite-dest --artifacts-dir dist
