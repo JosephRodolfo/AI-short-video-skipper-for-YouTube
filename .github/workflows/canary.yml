@@ -59,15 +59,35 @@ jobs:
       - uses: browser-actions/setup-geckodriver@latest
         if: matrix.browser == 'firefox'
         id: geckodriver
-
-      # Chrome for Testing still honours --load-extension; branded Chrome 137+
-      # ignores it, so the store build has to be driven by CfT.
-      - uses: browser-actions/setup-chrome@v1
-        if: matrix.browser == 'chrome'
-        id: chrome
         with:
-          chrome-version: stable
-          install-chromedriver: true
+          # An unauthenticated request hit the GitHub API rate limit in CI.
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Branded Chrome 137+ ignores --load-extension, so use Chrome for Testing
+      # (same build Cucumber/Puppeteer use) plus its matching chromedriver.
+      - name: Install Chrome for Testing
+        if: matrix.browser == 'chrome'
+        run: |
+          curl -fsS https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json -o /tmp/cft.json
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import urllib.request
+
+          data = json.load(open("/tmp/cft.json"))
+          stable = data["channels"]["Stable"]["downloads"]
+          for kind, target in (("chrome", "chrome-linux64"), ("chromedriver", "chromedriver-linux64")):
+              url = next(item["url"] for item in stable[kind] if item["platform"] == "linux64")
+              out = pathlib.Path(f"/tmp/{kind}.zip")
+              urllib.request.urlretrieve(url, out)
+              print(f"downloaded {kind} from {url}")
+          PY
+          unzip -q /tmp/chrome.zip -d "$HOME/cft"
+          unzip -q /tmp/chromedriver.zip -d "$HOME/cft"
+          chmod +x "$HOME/cft/chromedriver-linux64/chromedriver"
+          echo "CHROME_PATH=$HOME/cft/chrome-linux64/chrome" >> "$GITHUB_ENV"
+          echo "CHROMEDRIVER=$HOME/cft/chromedriver-linux64/chromedriver" >> "$GITHUB_ENV"
+          "$HOME/cft/chrome-linux64/chrome" --version
 
       - name: Install test dependencies
         run: |
@@ -85,9 +105,6 @@ jobs:
 
       - name: Run canary (Chrome)
         if: matrix.browser == 'chrome'
-        env:
-          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
-          CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
         run: |
           mkdir -p canary/artifacts
           xvfb-run -a python3 canary/canary.py \
