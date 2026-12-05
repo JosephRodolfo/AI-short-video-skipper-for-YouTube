@@ -10,7 +10,7 @@
 //   node scripts/build-chrome.mjs
 //   npx --yes web-ext@latest build --no-config-discovery \
 //     --source-dir build/chrome --artifacts-dir dist \
-//     --filename ai_label_detector_for_youtube-<version>-chrome.zip
+//     --filename ai_label_skipper-<version>-chrome.zip
 
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";

@@ -29,6 +29,15 @@ test("host access stays limited to desktop YouTube", () => {
   assert.equal(manifest.manifest_version, 3);
 });
 
+test("add-on name keeps third-party trademarks out", () => {
+  assert.equal(
+    /youtube/i.test(manifest.name),
+    false,
+    "use the description for platform wording; store policy penalises a brand in the name"
+  );
+  assert.ok(manifest.name.trim().length > 0, "name must not be empty");
+});
+
 test("permissions and data collection declarations are unchanged", () => {
   assert.deepEqual(manifest.permissions, ["storage", "activeTab"]);
   const gecko = manifest.browser_specific_settings.gecko;

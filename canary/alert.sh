@@ -81,7 +81,7 @@ assignee="${ALERT_ASSIGNEE:-}"
 
 create_issue() {
   gh issue create \
-    --title "Canary failure: AI Label Detector" \
+    --title "Canary failure: AI Label Skipper" \
     --label canary \
     --body "$body" >/dev/null
 }
@@ -91,7 +91,7 @@ if [ -n "${existing:-}" ]; then
 elif [ -n "$assignee" ]; then
   # An org owner cannot be assigned; fall back to an unassigned issue.
   gh issue create \
-    --title "Canary failure: AI Label Detector" \
+    --title "Canary failure: AI Label Skipper" \
     --label canary \
     --body "$body" \
     --assignee "$assignee" >/dev/null || create_issue
@@ -102,7 +102,7 @@ fi
 if [ -n "${NTFY_TOPIC:-}" ]; then
   stage=$(printf '%s' "$body" | sed -n 's/^- Stage: `\(.*\)`$/\1/p' | head -n 1)
   curl -fsS \
-    -H "Title: AI Label Detector canary failed" \
+    -H "Title: AI Label Skipper canary failed" \
     -H "Priority: high" \
     -H "Tags: warning" \
     -d "Stage: ${stage:-unknown}. ${run_url}" \

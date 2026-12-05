@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scheduled live canary for the AI Label Detector for YouTube extension.
+"""Scheduled live canary for the AI Label Skipper extension.
 
 The workflow builds the extension, installs it into a real Firefox, opens a
 curated Short that YouTube labels "Made with AI", and checks that the extension
@@ -78,12 +78,68 @@ SNAPSHOT_JS = """
 const c = document.querySelector('#shorts-container');
 const sr = document.getElementById('ytai-detector-host')?.shadowRoot;
 const toast = sr && sr.querySelector('.ytai-toast');
+const m = location.pathname.match(/^\\/shorts\\/([^/?#]+)/);
 return {
   scrollTop: c ? c.scrollTop : -1,
   url: location.href,
+  shortId: m ? m[1] : null,
   toast: !!(toast && !toast.hidden),
   host: !!sr
 };
+"""
+
+# YouTube snaps the feed to the first reel shortly after load. Wait until the
+# scroll position holds still so that snap is not read as the extension acting.
+SETTLE_JS = """
+const done = arguments[arguments.length - 1];
+const limit = arguments[0] || 3000;
+const c = document.querySelector('#shorts-container');
+if (!c) { done(false); return; }
+const start = Date.now();
+let last = c.scrollTop;
+let stableSince = start;
+const tick = () => {
+  const now = Date.now();
+  if (c.scrollTop !== last) { last = c.scrollTop; stableSince = now; }
+  if (now - stableSince > 400 || now - start > limit) { done(true); return; }
+  setTimeout(tick, 100);
+};
+tick();
+"""
+
+# A cold YouTube session sometimes keeps only the first reel mounted and leaves
+# the container unscrollable, so *no one* could advance the feed. Distinguish
+# that from the extension failing to act.
+FEED_STATE_JS = """
+const c = document.querySelector('#shorts-container');
+if (!c) return { scrollable: false, reels: 0, room: 0, top: 0 };
+const reels = c.querySelectorAll('.reel-video-in-sequence-new').length;
+const room = c.scrollHeight - c.clientHeight;
+return {
+  scrollable: room >= Math.max(120, c.clientHeight * 0.5),
+  reels,
+  room,
+  top: c.scrollTop,
+};
+"""
+
+# Fixture preflight: with no extension installed, prove that *anything* could
+# advance this feed. If this fails the environment is wrong, not the extension.
+PREFLIGHT_SCROLL_JS = """
+const done = arguments[arguments.length - 1];
+const c = document.querySelector('#shorts-container');
+if (!c) { done({ error: 'no-container' }); return; }
+const reels = [...c.querySelectorAll('.reel-video-in-sequence-new')];
+const start = c.scrollTop;
+const next = reels[1] ? reels[1].offsetTop : start + c.clientHeight;
+try { c.scrollTo({ top: next, behavior: 'auto' }); } catch (e) { c.scrollTop = next; }
+setTimeout(() => done({
+  start,
+  target: next,
+  after: c.scrollTop,
+  moved: Math.abs(c.scrollTop - start) > 20,
+  reels: reels.length,
+}), 400);
 """
 
 WATCH_LABEL_JS = """
@@ -143,15 +199,26 @@ def build_firefox(headless: bool, extension: Path | None) -> webdriver.Firefox:
     driver = webdriver.Firefox(options=options, service=service)
 
     if extension:
-        if hasattr(driver, "install_web_extension"):
-            try:
-                driver.install_web_extension(str(extension), permanent=False)
-            except Exception:
-                driver.install_addon(str(extension), temporary=True)
-        else:  # older Selenium
-            driver.install_addon(str(extension), temporary=True)
+        install_extension(driver, extension)
 
     return driver
+
+
+def install_extension(driver, extension: Path) -> None:
+    if hasattr(driver, "install_web_extension"):
+        try:
+            driver.install_web_extension(str(extension), permanent=False)
+        except Exception:
+            driver.install_addon(str(extension), temporary=True)
+    else:  # older Selenium
+        driver.install_addon(str(extension), temporary=True)
+
+
+def quit_driver(driver) -> None:
+    try:
+        driver.quit()
+    except Exception:
+        pass
 
 
 def build_chrome(headless: bool, extension: Path | None) -> webdriver.Chrome:
@@ -323,6 +390,12 @@ def write_summary(result: dict) -> None:
         lines.append(f"- Detail: {result['message']}")
     if result.get("watch"):
         lines.append(f"- Watch page: {result['watch']}")
+    fixture = result.get("fixture") or {}
+    if fixture:
+        lines.append(
+            f"- Fixture (no extension): `{fixture.get('videoId')}` "
+            f"reels={fixture.get('reels')} room={fixture.get('room')}px"
+        )
     links = result.get("links") or {}
     if links:
         broken = links.get("broken") or []
@@ -339,6 +412,69 @@ def write_summary(result: dict) -> None:
         pass
 
 
+def write_result(result: dict) -> None:
+    (ARTIFACTS / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    write_summary(result)
+
+
+def preflight(driver, videos: list[dict], timeout: float) -> dict:
+    """Validate the fixture with the extension absent.
+
+    Answers "is this Short a usable test rig right now?" before the extension is
+    allowed to influence the page: right video, label visible, at least two reels
+    mounted, and a container that actually scrolls for a plain script.
+    """
+    reasons: list[str] = []
+    for video in videos:
+        vid = video["id"]
+        print(f"[canary] preflight {vid}", flush=True)
+        driver.get(f"https://www.youtube.com/shorts/{vid}?hl=en&gl=US")
+        if not wait_js(driver, f"return !!document.querySelector('{SHORTS_CONTAINER}')", timeout):
+            reasons.append(f"{vid}: no #shorts-container")
+            continue
+
+        driver.execute_async_script(SETTLE_JS, 4000)
+
+        if f"/shorts/{vid}" not in (driver.current_url or ""):
+            reasons.append(f"{vid}: redirected to {driver.current_url}")
+            continue
+
+        if not wait_js(driver, VISIBLE_LABEL_JS, timeout):
+            reasons.append(f"{vid}: no visible AI label")
+            continue
+
+        state = driver.execute_script(FEED_STATE_JS)
+        if not state["scrollable"] or state["reels"] < 2:
+            reasons.append(
+                f"{vid}: feed not advanceable "
+                f"(reels={state['reels']}, room={state['room']}px)"
+            )
+            continue
+
+        scroll = driver.execute_async_script(PREFLIGHT_SCROLL_JS)
+        if not scroll.get("moved"):
+            reasons.append(f"{vid}: container did not scroll ({scroll})")
+            continue
+
+        print(
+            f"[canary] preflight ok for {vid} "
+            f"(reels={state['reels']}, moved to {scroll['after']:.0f}px)",
+            flush=True,
+        )
+        return {
+            "videoId": vid,
+            "reels": state["reels"],
+            "room": state["room"],
+            "scrolledTo": scroll["after"],
+        }
+
+    raise Failure(
+        "fixture",
+        "No curated video is a usable test rig right now: " + "; ".join(reasons[:3]),
+        exit_code=2,
+    )
+
+
 def run(
     zip_path: Path | None,
     timeout: float,
@@ -346,6 +482,7 @@ def run(
     skip_links: bool = False,
     browser: str = "firefox",
     extension_dir: Path | None = None,
+    use_preflight: bool = False,
 ) -> tuple[dict, int]:
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     result: dict = {
@@ -370,7 +507,68 @@ def run(
             flush=True,
         )
 
-    driver = build_driver(browser, headless, extension_dir)
+    # Fixture check first, in a browser with no extension loaded, so a bad rig
+    # can never be reported as a broken extension. A cold session sometimes gets
+    # a degraded Shorts page, so one retry keeps that from becoming an alert.
+    probe = None
+    driver = None
+    fixture_attempts = 2 if use_preflight else 0
+
+    for attempt in range(fixture_attempts):
+        probe = build_driver(browser, headless)
+        try:
+            result["firefox"] = probe.capabilities.get("browserVersion")
+            result["fixture"] = preflight(probe, videos, timeout)
+        except Failure as exc:
+            retry = exc.stage == "fixture" and attempt + 1 < fixture_attempts
+            if retry:
+                print(
+                    f"[canary] fixture attempt {attempt + 1} failed "
+                    f"({exc.message}); retrying in a fresh browser",
+                    flush=True,
+                )
+                quit_driver(probe)
+                probe = None
+                continue
+            result.update({"ok": False, "stage": exc.stage, "message": exc.message})
+            dump_artifacts(probe)
+            write_result(result)
+            quit_driver(probe)
+            return result, exc.exit_code
+        except Exception as exc:  # noqa: BLE001
+            result.update(
+                {"ok": False, "stage": "harness", "message": f"{type(exc).__name__}: {exc}"}
+            )
+            dump_artifacts(probe)
+            write_result(result)
+            quit_driver(probe)
+            return result, 1
+        else:
+            break
+
+    if probe is not None:
+        validated = result["fixture"]["videoId"]
+        videos = [v for v in videos if v["id"] == validated] + [
+            v for v in videos if v["id"] != validated
+        ]
+
+        # Firefox can install the add-on at runtime, so keep the exact session the
+        # preflight approved: a second load can land in a degraded page state
+        # (single reel, unscrollable) and look like an extension failure.
+        if browser == "firefox":
+            try:
+                install_extension(probe, zip_path)
+            except Exception:
+                quit_driver(probe)
+            else:
+                driver = probe
+
+    # Firefox installs the built zip; Chrome loads the unpacked directory the
+    # build script prepared. Passing the wrong one silently runs the canary
+    # without the extension, which looks exactly like a broken extension.
+    if driver is None:
+        extension = extension_dir if browser == "chrome" else zip_path
+        driver = build_driver(browser, headless, extension)
     try:
         result["firefox"] = driver.capabilities.get("browserVersion")
         driver.set_window_size(1280, 900)
@@ -385,6 +583,7 @@ def run(
 
         short_id = None
         stale_reasons: list[str] = []
+        unscrollable: list[str] = []
         for video in videos:
             vid = video["id"]
             print(f"[canary] trying {vid}", flush=True)
@@ -394,20 +593,21 @@ def run(
                 continue
 
             # Let the initial snap settle, then watch for either the label or the
-            # extension acting on it. The extension may skip before the badge can
-            # be inspected, so an observed effect counts as success.
-            time.sleep(1.0)
+            # extension acting on it. The video id in the URL, not the scroll
+            # position, is the anchor: the extension can skip before any baseline
+            # can be captured, and the next reel may carry an AI label of its own
+            # (which used to be misreported as "label present, feed unchanged").
+            driver.execute_async_script(SETTLE_JS, 4000)
             baseline = driver.execute_script(SNAPSHOT_JS)
             deadline = time.time() + timeout
             saw_label = False
             effect = False
             while time.time() < deadline:
                 snap = driver.execute_script(SNAPSHOT_JS)
-                if (
-                    snap["url"] != baseline["url"]
-                    or snap["toast"]
-                    or abs(snap["scrollTop"] - baseline["scrollTop"]) > 50
-                ):
+                if snap["shortId"] and snap["shortId"] != vid:
+                    effect = True
+                    break
+                if snap["toast"] or abs(snap["scrollTop"] - baseline["scrollTop"]) > 50:
                     effect = True
                     break
                 if driver.execute_script(VISIBLE_LABEL_JS):
@@ -420,6 +620,16 @@ def run(
                 print(f"[canary] skip worked for {vid}", flush=True)
                 break
             if saw_label:
+                state = driver.execute_script(FEED_STATE_JS)
+                if not state["scrollable"]:
+                    print(
+                        f"[canary] {vid}: feed not scrollable in this session "
+                        f"(reels={state['reels']}, room={state['room']}px); "
+                        "not blaming the extension",
+                        flush=True,
+                    )
+                    unscrollable.append(vid)
+                    continue
                 raise Failure(
                     "shorts-skip",
                     f"AI label was present but the feed did not advance for {vid}",
@@ -427,6 +637,14 @@ def run(
             stale_reasons.append(f"{vid}: no visible AI label within {timeout:.0f}s")
 
         if not short_id:
+            if unscrollable:
+                raise Failure(
+                    "feed-not-scrollable",
+                    "The Shorts feed stayed unscrollable (only one reel mounted, no "
+                    "scroll room) and no curated video could be tested; this is the "
+                    f"page, not the extension ({', '.join(unscrollable)})",
+                    exit_code=2,
+                )
             raise Failure(
                 "test-data",
                 "No curated video shows the AI label any more; update canary/videos.json "
@@ -470,8 +688,7 @@ def run(
             driver.quit()
         except Exception:
             pass
-        (ARTIFACTS / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-        write_summary(result)
+        write_result(result)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -482,7 +699,7 @@ def main(argv: list[str] | None = None) -> int:
         nargs="?",
         help="Path to the built extension zip (Firefox)",
     )
-    parser.add_argument("--timeout", type=float, default=20.0, help="Seconds to wait per check")
+    parser.add_argument("--timeout", type=float, default=40.0, help="Seconds to wait per check")
     parser.add_argument("--headless", action="store_true", help="Run the browser headless")
     parser.add_argument(
         "--browser",
@@ -499,6 +716,11 @@ def main(argv: list[str] | None = None) -> int:
         "--skip-links",
         action="store_true",
         help="Do not probe the external links shipped in the extension",
+    )
+    parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Validate the fixture in a browser without the extension first",
     )
     args = parser.parse_args(argv)
 
@@ -524,6 +746,7 @@ def main(argv: list[str] | None = None) -> int:
         args.skip_links,
         args.browser,
         extension_dir,
+        args.preflight,
     )
     print(json.dumps(result, indent=2), flush=True)
     return code

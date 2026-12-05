@@ -42,7 +42,7 @@ jobs:
           VERSION=$(node -p "require('./manifest.json').version")
           npx --yes web-ext@latest build --no-config-discovery \
             --source-dir build/chrome --artifacts-dir dist \
-            --filename "ai_label_detector_for_youtube-$VERSION-chrome.zip"
+            --filename "ai_label_skipper-$VERSION-chrome.zip"
 
       - name: Verify Chrome package
         run: |

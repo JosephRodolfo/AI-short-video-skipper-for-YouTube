@@ -1,4 +1,4 @@
-# AI Label Detector for YouTube (Firefox + Chrome)
+# AI Label Skipper (Firefox + Chrome)
 
 Unofficial extension that finds YouTube's **"Made with AI"** disclosure and
 gets AI-labeled Shorts out of your way automatically. Not affiliated with
@@ -183,7 +183,7 @@ URL, permission justification, data handling, and expected behavior.
 `manifest.json` stays the single source of truth; the Chrome build is generated
 from it so the two can never drift (enforced by `tests/chrome-build.test.js`).
 
-Firefox (prints `dist/ai_label_detector_for_youtube-<version>.zip`):
+Firefox (prints `dist/ai_label_skipper-<version>.zip`):
 
 ```bash
 web-ext build --overwrite-dest --artifacts-dir dist
@@ -195,7 +195,7 @@ Chrome / Edge:
 node scripts/build-chrome.mjs   # writes build/chrome with a Chrome-safe manifest
 VERSION=$(node -p "require('./manifest.json').version")
 web-ext build --no-config-discovery --source-dir build/chrome \
-  --artifacts-dir dist --filename "ai_label_detector_for_youtube-$VERSION-chrome.zip"
+  --artifacts-dir dist --filename "ai_label_skipper-$VERSION-chrome.zip"
 ```
 
 The only differences in the Chrome manifest are the removal of
@@ -221,15 +221,24 @@ extension twice and drives **two real browsers** in a matrix — Firefox and
 Chrome — installing the add-on, opening the Shorts listed in
 `canary/videos.json`, and asserting that:
 
+0. **the fixture itself is usable** (`--preflight`): a browser *without* the
+   extension loads the curated Short, sees the AI label, finds at least two
+   mounted reels, and proves a plain script scroll advances the feed. Failing
+   this exits 2 with stage `fixture`, so a bad rig is never blamed on the add-on.
 1. an independent check still finds YouTube's AI label on the page,
-2. the feed actually advanced (scroll position or URL changed) or the skip toast
-   appeared,
+2. the feed actually advanced — the URL's video id changed, or the skip toast
+   appeared (the id is the anchor, because the extension may skip before any
+   snapshot can be taken),
 3. the watch-page warning banner appears (best effort; inconclusive if the watch
    page never exposes the label),
 4. every external link shipped in the built zip (popup footer, banner "What this
    label means") still resolves. A 404/410 or DNS/TLS failure fails the run with
    stage `links` and is appended to the canary issue as a *Dead links* section;
    bot-protected responses (401/403/429) are listed but not treated as dead.
+
+The Firefox leg also re-runs `web-ext lint` (the same validator AMO runs on
+upload) before building, so a packaging regression fails within six hours instead
+of at submission time.
 
 If none of the curated videos shows the label any more, the run fails with stage
 `test-data` (update `canary/videos.json`) instead of blaming the extension. On

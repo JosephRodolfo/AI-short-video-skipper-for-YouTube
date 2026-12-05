@@ -1,4 +1,4 @@
-# Privacy Policy — AI Label Detector for YouTube
+# Privacy Policy — AI Label Skipper
 
 Last updated: 2026-12-05
 

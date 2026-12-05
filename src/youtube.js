@@ -1,5 +1,5 @@
 /*
- * YouTube DOM adapter for AI Label Detector.
+ * YouTube DOM adapter for AI Label Skipper.
  *
  * All knowledge about YouTube's markup lives here: selectors, detector
  * strategies, Shorts viewport geometry and the one-item scroll. If YouTube
@@ -143,16 +143,30 @@
     const reels = getReels(container);
     if (reels.length === 0) return null;
 
-    const reel = findReelFor(signalEl) || findCurrentReel(container, reels);
-    if (!reel) return null;
+    const reel = findReelFor(signalEl) || findCurrentReel(container, reels) || reels[0];
+    if (!reel) return { notReady: true };
 
     const index = reels.indexOf(reel);
     const offsets = reels.map((item) => item.offsetTop);
     const delta = core.skipDelta(offsets, index, container.clientHeight);
 
     const startTop = container.scrollTop;
-    const target = startTop + delta;
+    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    const target = Math.min(startTop + delta, maxTop);
 
+    // The feed is virtualized: right after load only the visible reel may be
+    // mounted, so there is no room to scroll a whole Short. Scroll to the end of
+    // what is mounted (which makes YouTube append the next reel) and flag the
+    // attempt so the caller retries instead of blacklisting the video.
+    const short = target - startTop < Math.min(delta, container.clientHeight) * 0.5;
+    if (short && maxTop - startTop < 8) return { notReady: true };
+
+    scrollContainer(container, target);
+
+    return { container, reel, startTop, target, notReady: short };
+  }
+
+  function scrollContainer(container, target) {
     try {
       container.scrollTo({ top: target, behavior: "smooth" });
     } catch {
@@ -161,12 +175,12 @@
 
     // Some browsers ignore smooth scrolling in background tabs.
     window.setTimeout(() => {
-      if (Math.abs(container.scrollTop - target) > Math.abs(delta) * 0.6) {
-        container.scrollTop = target;
+      try {
+        if (Math.abs(container.scrollTop - target) > 4) container.scrollTop = target;
+      } catch {
+        /* ignore */
       }
     }, 500);
-
-    return { container, reel, startTop, target };
   }
 
   return {

@@ -1,4 +1,4 @@
-/* Popup logic for YouTube AI Label Detector. */
+/* Popup logic for AI Label Skipper. */
 
 const api = typeof browser !== "undefined" ? browser : globalThis.chrome;
 const DEFAULTS = { autoSkip: true, warnOnWatch: true };

@@ -1,5 +1,5 @@
 /*
- * Pure logic for AI Label Detector for YouTube.
+ * Pure logic for AI Label Skipper.
  *
  * No DOM, no browser APIs, no timers. Everything here is deterministic and
  * unit-testable under Node (see tests/core.test.js). Attached to

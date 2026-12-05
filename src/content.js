@@ -1,5 +1,5 @@
 /*
- * Orchestration for AI Label Detector for YouTube.
+ * Orchestration for AI Label Skipper.
  *
  * Wires the pure logic (core), the YouTube adapter (youtube) and the shadow UI
  * (widget) together. No selector or history maths lives here.
@@ -15,7 +15,7 @@
   const youtube = root.youtube;
   const widget = root.widget;
   if (!core || !youtube || !widget) {
-    console.warn("[AI Label Detector] helper modules failed to load");
+    console.warn("[AI Label Skipper] helper modules failed to load");
     return;
   }
 
@@ -27,6 +27,8 @@
 
   const skippedReels = new WeakSet();
   const skippedVideoIds = new Set();
+  const notReadySince = new Map();
+  const NOT_READY_GIVE_UP_MS = 30000;
   const failedReels = new WeakSet();
   const skipFailedIds = new Set();
   const dismissedFor = new Set();
@@ -246,6 +248,22 @@
       return;
     }
 
+    if (attempt.notReady) {
+      // Virtualized feed: the reel below has not been mounted yet, so the scroll
+      // above only nudged the loaded content. Keep retrying (quietly) for a good
+      // while before giving up, because a slow load must not be mistaken for a
+      // video that cannot be skipped.
+      skipInFlight = false;
+      const since = (videoId && notReadySince.get(videoId)) || Date.now();
+      if (videoId) notReadySince.set(videoId, since);
+      if (Date.now() - since < NOT_READY_GIVE_UP_MS) {
+        scheduleScan(400);
+        return;
+      }
+      markSkipFailed(videoId, reel);
+      return;
+    }
+
     const urlBefore = location.href;
     const movedNow = () =>
       core.verificationSucceeded({
@@ -265,6 +283,7 @@
           skippedVideoIds.add(videoId);
           attempt.reel.__ytaiSkippedId = videoId;
           rememberSkipped(videoId);
+          notReadySince.delete(videoId);
         }
         showToast();
       } else {

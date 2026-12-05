@@ -46,6 +46,12 @@ jobs:
         if: matrix.browser == 'firefox'
         run: npx --yes web-ext@latest build --overwrite-dest --artifacts-dir dist
 
+      # Same validator AMO runs on upload, so a packaging regression between
+      # pushes fails here instead of at submission time.
+      - name: Validate with the AMO linter
+        if: matrix.browser == 'firefox'
+        run: npx --yes web-ext@latest lint
+
       - name: Prepare extension (Chrome)
         if: matrix.browser == 'chrome'
         run: node scripts/build-chrome.mjs
@@ -101,14 +107,14 @@ jobs:
           GECKODRIVER: ${{ steps.geckodriver.outputs.geckodriver-path }}
         run: |
           mkdir -p canary/artifacts
-          xvfb-run -a python3 canary/canary.py dist/*.zip --browser firefox
+          xvfb-run -a python3 canary/canary.py dist/*.zip --browser firefox --preflight
 
       - name: Run canary (Chrome)
         if: matrix.browser == 'chrome'
         run: |
           mkdir -p canary/artifacts
           xvfb-run -a python3 canary/canary.py \
-            --browser chrome --extension-dir build/chrome --skip-links
+            --browser chrome --extension-dir build/chrome --skip-links --preflight
 
       - name: Upload failure artifacts
         if: failure()
