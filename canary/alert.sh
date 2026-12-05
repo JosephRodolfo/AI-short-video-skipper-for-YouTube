@@ -75,29 +75,28 @@ print("\n\n".join(sections))
 PY
 )
 
-# Assign the issue so GitHub notifies the owner even without watching the repo.
-assignee="${ALERT_ASSIGNEE:-${GITHUB_REPOSITORY_OWNER:-}}"
+# Issues stay unassigned: assignment is what triggers an email, so the owner is
+# only notified when ALERT_ASSIGNEE is set deliberately as a repository variable.
+assignee="${ALERT_ASSIGNEE:-}"
+
+create_issue() {
+  gh issue create \
+    --title "Canary failure: AI Label Detector" \
+    --label canary \
+    --body "$body" >/dev/null
+}
 
 if [ -n "${existing:-}" ]; then
   gh issue comment "$existing" --body "$body" >/dev/null
+elif [ -n "$assignee" ]; then
+  # An org owner cannot be assigned; fall back to an unassigned issue.
+  gh issue create \
+    --title "Canary failure: AI Label Detector" \
+    --label canary \
+    --body "$body" \
+    --assignee "$assignee" >/dev/null || create_issue
 else
-  create_issue() {
-    gh issue create \
-      --title "Canary failure: AI Label Detector" \
-      --label canary \
-      --body "$body" >/dev/null
-  }
-
-  if [ -n "$assignee" ]; then
-    # An org owner cannot be assigned; fall back to an unassigned issue.
-    gh issue create \
-      --title "Canary failure: AI Label Detector" \
-      --label canary \
-      --body "$body" \
-      --assignee "$assignee" >/dev/null || create_issue
-  else
-    create_issue
-  fi
+  create_issue
 fi
 
 if [ -n "${NTFY_TOPIC:-}" ]; then

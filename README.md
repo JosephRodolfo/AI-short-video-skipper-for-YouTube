@@ -250,14 +250,15 @@ Optional repository secrets:
 How alerts reach you:
 
 - **GitHub issue (always):** a failed run opens or comments on an issue labeled
-  `canary`, assigned to the repository owner (or the `ALERT_ASSIGNEE` repository
-  variable). The issue is closed automatically once the canary passes again.
+  `canary`. Issues are **left unassigned** so no email is triggered; set the
+  `ALERT_ASSIGNEE` repository variable to opt into assignment emails. The issue
+  is closed automatically once the canary passes again.
 - **Push (optional):** subscribe to your ntfy topic on a phone; the workflow
   pushes the failure stage and run URL.
 - **Dead-man's switch (optional):** a missed Healthchecks ping alerts you if the
   workflow stops running at all (for example if GitHub disables the schedule).
 - GitHub Actions failure emails are not sent to the repository owner for
-  scheduled runs, so use the issue or ntfy channel as the reliable alert.
+  scheduled runs, so the issue (or ntfy/Healthchecks) is the reliable channel.
 
 
 Run it locally:
