@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 # Create or update the canary failure issue and send a push notification.
+#
+# The Firefox + Chrome matrix uploads one artifact per browser, so this script
+# collects every result.json it can find and reports them in a single issue
+# (one section per browser).
 set -euo pipefail
 
-run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}"
-stage="unknown"
-message="See the failed run and its artifacts."
-
-if [ -f canary/artifacts/result.json ]; then
-  stage=$(python3 -c "import json;print(json.load(open('canary/artifacts/result.json')).get('stage','unknown'))" 2>/dev/null || echo unknown)
-  message=$(python3 -c "import json;print(json.load(open('canary/artifacts/result.json')).get('message',''))" 2>/dev/null || true)
-fi
+run_url="${RUN_URL:-${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}}"
 
 gh label create canary --color "B60205" --description "Scheduled canary failures" 2>/dev/null || true
 
@@ -19,43 +16,64 @@ existing=$(
     2>/dev/null | head -n 1 || true
 )
 
-body=$(printf 'Canary failed.\n\n- Stage: `%s`\n- Detail: %s\n- Run: %s\n- Artifacts: uploaded to the failed run (screenshot + DOM dump).\n' \
-  "$stage" "$message" "$run_url")
-
-# Link rot is reported as an extra section so one issue covers both a broken
-# selector and a dead help URL.
-links_section=""
-if [ -f canary/artifacts/result.json ]; then
-  links_section=$(
-    python3 - <<'PY' 2>/dev/null || true
+body=$(
+  RUN_URL="$run_url" python3 - <<'PY'
+import glob
 import json
+import os
 
-try:
-    data = json.load(open("canary/artifacts/result.json"))
-except Exception:
-    raise SystemExit(0)
+run_url = os.environ.get("RUN_URL", "")
+sections: list[str] = []
 
-links = data.get("links") or {}
-broken = links.get("broken") or []
-blocked = links.get("blocked") or []
-if not broken:
-    raise SystemExit(0)
+for path in sorted(glob.glob("canary/artifacts/**/result.json", recursive=True)):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        continue
+    if data.get("ok"):
+        continue
 
-print("\n**Dead links shipped in the extension**\n")
-for item in broken:
-    sources = ", ".join(item.get("sources") or [])
-    print(f"- {item.get('url')} — {item.get('detail')} (used in {sources})")
-if blocked:
-    print("\nBlocked (checked but bot-protected, not treated as dead):\n")
-    for item in blocked:
-        print(f"- {item.get('url')} — {item.get('detail')}")
+    label = os.path.basename(os.path.dirname(path)).replace("canary-artifacts-", "")
+    if label in ("", "artifacts"):
+        label = data.get("browser") or "canary"
+
+    lines = [
+        f"### {label}",
+        "",
+        f"- Stage: `{data.get('stage', 'unknown')}`",
+        f"- Detail: {data.get('message', '')}",
+        f"- Browser: `{data.get('browser') or 'firefox'} "
+        f"{data.get('firefox') or 'unknown'}`",
+        f"- Test video: `{data.get('videoId') or 'n/a'}`",
+    ]
+
+    links = data.get("links") or {}
+    broken = links.get("broken") or []
+    if broken:
+        lines += ["", "**Dead links shipped in the extension**", ""]
+        for item in broken:
+            sources = ", ".join(item.get("sources") or [])
+            lines.append(f"- {item.get('url')} — {item.get('detail')} (used in {sources})")
+    blocked = links.get("blocked") or []
+    if blocked:
+        lines += ["", "Blocked (bot-protected, not treated as dead):", ""]
+        for item in blocked:
+            lines.append(f"- {item.get('url')} — {item.get('detail')}")
+
+    sections.append("\n".join(lines))
+
+if not sections:
+    sections.append("No `result.json` was uploaded; check the run log for a harness failure.")
+
+print("Canary failed.")
+print()
+print(f"- Run: {run_url}")
+print("- Artifacts: uploaded to the failed run(s) (screenshot + DOM dump).")
+print()
+print("\n\n".join(sections))
 PY
-  )
-fi
-
-if [ -n "$links_section" ]; then
-  body=$(printf '%s\n%s\n' "$body" "$links_section")
-fi
+)
 
 # Assign the issue so GitHub notifies the owner even without watching the repo.
 assignee="${ALERT_ASSIGNEE:-${GITHUB_REPOSITORY_OWNER:-}}"
@@ -83,10 +101,11 @@ else
 fi
 
 if [ -n "${NTFY_TOPIC:-}" ]; then
+  stage=$(printf '%s' "$body" | sed -n 's/^- Stage: `\(.*\)`$/\1/p' | head -n 1)
   curl -fsS \
     -H "Title: AI Label Detector canary failed" \
     -H "Priority: high" \
     -H "Tags: warning" \
-    -d "Stage: ${stage}. ${run_url}" \
+    -d "Stage: ${stage:-unknown}. ${run_url}" \
     "https://ntfy.sh/${NTFY_TOPIC}" >/dev/null || true
 fi

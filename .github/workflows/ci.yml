@@ -31,5 +31,26 @@ jobs:
       - name: Extension lint
         run: npx --yes web-ext@latest lint
 
-      - name: Package
+      - name: Prepare Chrome build
+        run: node scripts/build-chrome.mjs
+
+      - name: Package (Firefox)
         run: npx --yes web-ext@latest build --overwrite-dest --artifacts-dir dist
+
+      - name: Package (Chrome)
+        run: |
+          VERSION=$(node -p "require('./manifest.json').version")
+          npx --yes web-ext@latest build --no-config-discovery \
+            --source-dir build/chrome --artifacts-dir dist \
+            --filename "ai_label_detector_for_youtube-$VERSION-chrome.zip"
+
+      - name: Verify Chrome package
+        run: |
+          unzip -p dist/*-chrome.zip manifest.json | python3 -c "
+          import json, sys
+          m = json.load(sys.stdin)
+          assert 'browser_specific_settings' not in m, 'Firefox-only key leaked into Chrome build'
+          assert m['minimum_chrome_version'], 'minimum_chrome_version missing'
+          assert m['manifest_version'] == 3
+          print('chrome manifest ok')
+          "

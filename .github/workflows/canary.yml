@@ -1,7 +1,8 @@
 name: canary
 
-# Runs a real Firefox with the built extension against a curated AI-labeled
-# Short. Fails loudly (issue + optional push) when detection or skipping breaks.
+# Runs real browsers (Firefox + Chrome) with the built extension against a
+# curated AI-labeled Short. Fails loudly (issue + optional push) when detection,
+# skipping, the watch banner, or a shipped link breaks.
 #
 # Required: none. Optional repository secrets:
 #   NTFY_TOPIC       - ntfy.sh topic for phone push notifications
@@ -25,8 +26,15 @@ concurrency:
 
 jobs:
   canary:
+    name: canary (${{ matrix.browser }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, chrome]
     steps:
       - uses: actions/checkout@v5
 
@@ -34,55 +42,103 @@ jobs:
         with:
           node-version: 22
 
-      - name: Build extension
+      - name: Build extension (Firefox)
+        if: matrix.browser == 'firefox'
         run: npx --yes web-ext@latest build --overwrite-dest --artifacts-dir dist
 
+      - name: Prepare extension (Chrome)
+        if: matrix.browser == 'chrome'
+        run: node scripts/build-chrome.mjs
+
       - uses: browser-actions/setup-firefox@v1
+        if: matrix.browser == 'firefox'
         id: firefox
         with:
           firefox-version: latest
 
       - uses: browser-actions/setup-geckodriver@latest
+        if: matrix.browser == 'firefox'
         id: geckodriver
+
+      # Chrome for Testing still honours --load-extension; branded Chrome 137+
+      # ignores it, so the store build has to be driven by CfT.
+      - uses: browser-actions/setup-chrome@v1
+        if: matrix.browser == 'chrome'
+        id: chrome
+        with:
+          chrome-version: stable
+          install-chromedriver: true
 
       - name: Install test dependencies
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install selenium
 
-      - name: Run canary
+      - name: Run canary (Firefox)
+        if: matrix.browser == 'firefox'
         env:
           FIREFOX_PATH: ${{ steps.firefox.outputs.firefox-path }}
           GECKODRIVER: ${{ steps.geckodriver.outputs.geckodriver-path }}
         run: |
           mkdir -p canary/artifacts
-          xvfb-run -a python3 canary/canary.py dist/*.zip
+          xvfb-run -a python3 canary/canary.py dist/*.zip --browser firefox
+
+      - name: Run canary (Chrome)
+        if: matrix.browser == 'chrome'
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+          CHROMEDRIVER: ${{ steps.chrome.outputs.chromedriver-path }}
+        run: |
+          mkdir -p canary/artifacts
+          xvfb-run -a python3 canary/canary.py \
+            --browser chrome --extension-dir build/chrome --skip-links
 
       - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: canary-artifacts
+          name: canary-artifacts-${{ matrix.browser }}
           path: canary/artifacts
           if-no-files-found: ignore
           retention-days: 14
 
+  report:
+    name: report
+    needs: canary
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download failure artifacts
+        if: needs.canary.result != 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: canary-artifacts-*
+          path: canary/artifacts
+
       - name: Open or update alert issue
-        if: failure()
+        if: needs.canary.result != 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           ALERT_ASSIGNEE: ${{ vars.ALERT_ASSIGNEE }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash canary/alert.sh
 
       - name: Close alert issue after recovery
-        if: success()
+        if: needs.canary.result == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash canary/recovered.sh
 
       - name: Ping dead-man's switch
-        if: success()
+        if: needs.canary.result == 'success'
         env:
           HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
         run: |

@@ -117,7 +117,7 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def build_driver(headless: bool) -> webdriver.Firefox:
+def build_firefox(headless: bool, extension: Path | None) -> webdriver.Firefox:
     options = Options()
     binary = os.environ.get("FIREFOX_PATH")
     if binary:
@@ -140,7 +140,61 @@ def build_driver(headless: bool) -> webdriver.Firefox:
     if gecko and not os.path.exists(gecko):
         gecko = shutil.which(gecko) or None
     service = Service(executable_path=gecko) if gecko else Service()
-    return webdriver.Firefox(options=options, service=service)
+    driver = webdriver.Firefox(options=options, service=service)
+
+    if extension:
+        if hasattr(driver, "install_web_extension"):
+            try:
+                driver.install_web_extension(str(extension), permanent=False)
+            except Exception:
+                driver.install_addon(str(extension), temporary=True)
+        else:  # older Selenium
+            driver.install_addon(str(extension), temporary=True)
+
+    return driver
+
+
+def build_chrome(headless: bool, extension: Path | None) -> webdriver.Chrome:
+    from selenium.webdriver.chrome.options import Options as ChromeOptions
+    from selenium.webdriver.chrome.service import Service as ChromeService
+
+    options = ChromeOptions()
+    binary = os.environ.get("CHROME_PATH")
+    if binary:
+        options.binary_location = binary
+    if headless:
+        options.add_argument("--headless=new")
+
+    for arg in (
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-search-engine-choice-screen",
+        "--disable-features=Translate,MediaRouter",
+        "--disable-dev-shm-usage",
+        "--lang=en-US",
+    ):
+        options.add_argument(arg)
+    if headless:
+        options.add_argument("--disable-gpu")
+    if os.environ.get("CI") or os.environ.get("CHROME_NO_SANDBOX"):
+        options.add_argument("--no-sandbox")
+
+    if extension:
+        # Chrome loads an unpacked directory, never the packaged zip.
+        options.add_argument(f"--disable-extensions-except={extension}")
+        options.add_argument(f"--load-extension={extension}")
+
+    chrome_driver = os.environ.get("CHROMEDRIVER") or None
+    if chrome_driver and not os.path.exists(chrome_driver):
+        chrome_driver = shutil.which(chrome_driver) or None
+    service = ChromeService(executable_path=chrome_driver) if chrome_driver else ChromeService()
+    return webdriver.Chrome(options=options, service=service)
+
+
+def build_driver(browser: str, headless: bool, extension: Path | None = None):
+    if browser == "chrome":
+        return build_chrome(headless, extension)
+    return build_firefox(headless, extension)
 
 
 def wait_js(driver, script: str, timeout: float, args=(), poll: float = 0.25):
@@ -259,7 +313,8 @@ def write_summary(result: dict) -> None:
         f"## Canary {icon}",
         "",
         f"- Result: **{'pass' if result.get('ok') else 'fail'}**",
-        f"- Firefox: `{result.get('firefox') or 'unknown'}`",
+        f"- Browser: `{result.get('browser') or 'firefox'} "
+        f"{result.get('firefox') or 'unknown'}`",
         f"- Test video: `{result.get('videoId') or 'n/a'}`",
     ]
     if result.get("stage"):
@@ -285,17 +340,28 @@ def write_summary(result: dict) -> None:
 
 
 def run(
-    zip_path: Path, timeout: float, headless: bool, skip_links: bool = False
+    zip_path: Path | None,
+    timeout: float,
+    headless: bool,
+    skip_links: bool = False,
+    browser: str = "firefox",
+    extension_dir: Path | None = None,
 ) -> tuple[dict, int]:
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    result: dict = {"ok": False, "when": now(), "firefox": None, "videoId": None}
+    result: dict = {
+        "ok": False,
+        "when": now(),
+        "browser": browser,
+        "firefox": None,
+        "videoId": None,
+    }
     videos = load_videos()
     if not videos:
         raise Failure("test-data", "canary/videos.json has no usable entries", exit_code=2)
 
     # Cheap, browser-free check so a dead help link is reported alongside any
     # other failure (and on its own when everything else passes).
-    if not skip_links:
+    if not skip_links and zip_path:
         result["links"] = check_links(extract_links(zip_path))
         print(
             f"[canary] links: {len(result['links']['ok'])} ok, "
@@ -304,17 +370,10 @@ def run(
             flush=True,
         )
 
-    driver = build_driver(headless)
+    driver = build_driver(browser, headless, extension_dir)
     try:
         result["firefox"] = driver.capabilities.get("browserVersion")
         driver.set_window_size(1280, 900)
-        if hasattr(driver, "install_web_extension"):
-            try:
-                driver.install_web_extension(str(zip_path), permanent=False)
-            except Exception:
-                driver.install_addon(str(zip_path), temporary=True)
-        else:  # older Selenium
-            driver.install_addon(str(zip_path), temporary=True)
 
         # Best-effort consent/region stabilization, then each curated video.
         driver.get("https://www.youtube.com/?hl=en&gl=US")
@@ -417,9 +476,25 @@ def run(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("zip", type=Path, help="Path to the built extension zip")
+    parser.add_argument(
+        "zip",
+        type=Path,
+        nargs="?",
+        help="Path to the built extension zip (Firefox)",
+    )
     parser.add_argument("--timeout", type=float, default=20.0, help="Seconds to wait per check")
-    parser.add_argument("--headless", action="store_true", help="Run Firefox headless")
+    parser.add_argument("--headless", action="store_true", help="Run the browser headless")
+    parser.add_argument(
+        "--browser",
+        choices=("firefox", "chrome"),
+        default="firefox",
+        help="Browser to drive (Chrome loads --extension-dir instead of a zip)",
+    )
+    parser.add_argument(
+        "--extension-dir",
+        type=Path,
+        help="Unpacked extension directory (required for --browser chrome)",
+    )
     parser.add_argument(
         "--skip-links",
         action="store_true",
@@ -427,11 +502,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not args.zip.exists():
-        print(f"[canary] extension zip not found: {args.zip}", file=sys.stderr)
+    extension_dir = args.extension_dir.resolve() if args.extension_dir else None
+    zip_path = args.zip.resolve() if args.zip else None
+
+    if args.browser == "chrome":
+        if not extension_dir or not (extension_dir / "manifest.json").exists():
+            print(
+                "[canary] --extension-dir with a manifest.json is required for Chrome "
+                "(run: node scripts/build-chrome.mjs)",
+                file=sys.stderr,
+            )
+            return 1
+    elif not zip_path or not zip_path.exists():
+        print("[canary] extension zip not found (pass the built .zip path)", file=sys.stderr)
         return 1
 
-    result, code = run(args.zip.resolve(), args.timeout, args.headless, args.skip_links)
+    result, code = run(
+        zip_path,
+        args.timeout,
+        args.headless,
+        args.skip_links,
+        args.browser,
+        extension_dir,
+    )
     print(json.dumps(result, indent=2), flush=True)
     return code
 

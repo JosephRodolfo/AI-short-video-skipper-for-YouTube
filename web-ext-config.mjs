@@ -10,6 +10,8 @@ export default {
     "tests/**",
     "canary",
     "canary/**",
+    "build",
+    "build/**",
     ".github",
     ".github/**",
     "dist",

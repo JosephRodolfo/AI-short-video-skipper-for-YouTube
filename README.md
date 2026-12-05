@@ -1,8 +1,9 @@
-# AI Label Detector for YouTube (Firefox)
+# AI Label Detector for YouTube (Firefox + Chrome)
 
-Unofficial Firefox extension that finds YouTube's **"Made with AI"** disclosure
-and gets AI-labeled Shorts out of your way automatically. Not affiliated with
-YouTube or Google.
+Unofficial extension that finds YouTube's **"Made with AI"** disclosure and
+gets AI-labeled Shorts out of your way automatically. Not affiliated with
+YouTube or Google. Ships for **Firefox (AMO)** and **Chrome/Edge (CWS)** from the
+same source.
 
 - **Shorts:** when the Short on screen carries YouTube's AI label, the feed is
   scrolled to the next Short (no click needed) and a short toast confirms it.
@@ -103,7 +104,7 @@ Everything else is in memory only: `skippedVideoIds`, `skippedReels`,
 ## Files
 
 ```
-manifest.json            Firefox MV3 manifest
+manifest.json            Firefox MV3 manifest (single source of truth)
 web-ext-config.mjs       dev-only file exclusions for web-ext
 src/core.js              pure logic: policy, history, URL parsing (testable)
 src/youtube.js           YouTube selectors and DOM adapter
@@ -111,16 +112,20 @@ src/widget.js            shadow-DOM banner and toast
 src/content.js           orchestration, settings, storage, lifecycle
 src/popup.html|css|js    toolbar popup and settings
 tests/core.test.js       unit tests for the pure logic
+tests/manifest.test.js   packaging/config contract tests
+tests/chrome-build.test.js  asserts the Chrome manifest only drops Firefox keys
 icons/                   generated PNG icons
 scripts/make_icons.py    regenerates the icons (Pillow)
-.github/workflows/canary.yml      scheduled live canary
+scripts/build-chrome.mjs prepares build/chrome (strips Firefox-only keys)
+.github/workflows/canary.yml      scheduled live canary (Firefox + Chrome)
 .github/workflows/canary-fix.yml  manual AI repair (workflow_dispatch only)
-.github/workflows/ci.yml          unit tests + lint on push/PR
+.github/workflows/ci.yml          unit tests + lint + packaging on push/PR
 canary/                  Selenium canary, curated test videos, fixer
 REVIEWER_NOTES.md        copy-paste notes for the AMO reviewer field
 PRIVACY.md               privacy policy
 LICENSE                  MPL-2.0
 screenshots/             AMO listing screenshots
+screenshots/store/       1280x800 screenshots for the Chrome Web Store
 ```
 
 Regenerate icons with:
@@ -173,11 +178,48 @@ timestamps, 30-day TTL, 1000-entry cap, clearable from the popup) live in
 See [REVIEWER_NOTES.md](REVIEWER_NOTES.md) for copy-paste notes covering the test
 URL, permission justification, data handling, and expected behavior.
 
+## Build packages (AMO + Chrome Web Store)
+
+`manifest.json` stays the single source of truth; the Chrome build is generated
+from it so the two can never drift (enforced by `tests/chrome-build.test.js`).
+
+Firefox (prints `dist/ai_label_detector_for_youtube-<version>.zip`):
+
+```bash
+web-ext build --overwrite-dest --artifacts-dir dist
+```
+
+Chrome / Edge:
+
+```bash
+node scripts/build-chrome.mjs   # writes build/chrome with a Chrome-safe manifest
+VERSION=$(node -p "require('./manifest.json').version")
+web-ext build --no-config-discovery --source-dir build/chrome \
+  --artifacts-dir dist --filename "ai_label_detector_for_youtube-$VERSION-chrome.zip"
+```
+
+The only differences in the Chrome manifest are the removal of
+`browser_specific_settings` (the AMO identity plus `data_collection_permissions`)
+and the addition of `minimum_chrome_version: "116"`. Everything else — MV3,
+`storage` + `activeTab`, the content-script list, the popup — is identical.
+
+Chrome Web Store checklist:
+
+- Upload `dist/*-chrome.zip`, not the Firefox zip.
+- One-time $5 developer registration, 2FA and verified email required.
+- Screenshots must be `1280x800` or `640x400` — use `screenshots/store/`.
+- Privacy practices tab: single purpose (skip AI-labeled Shorts), justify
+  `storage`, `activeTab` and `youtube.com` access, declare **no** data
+  collection, and no remote code.
+- Every update is re-reviewed, so bump `version` in `manifest.json` per release.
+- Edge and Opera accept the same Chrome zip.
+
 ## Canary monitoring
 
 `.github/workflows/canary.yml` runs every 6 hours (and on demand). It builds the
-extension, installs it into a real Firefox with Selenium/geckodriver, opens the
-Shorts listed in `canary/videos.json`, and asserts that:
+extension twice and drives **two real browsers** in a matrix — Firefox and
+Chrome — installing the add-on, opening the Shorts listed in
+`canary/videos.json`, and asserting that:
 
 1. an independent check still finds YouTube's AI label on the page,
 2. the feed actually advanced (scroll position or URL changed) or the skip toast
@@ -191,8 +233,14 @@ Shorts listed in `canary/videos.json`, and asserts that:
 
 If none of the curated videos shows the label any more, the run fails with stage
 `test-data` (update `canary/videos.json`) instead of blaming the extension. On
-failure it uploads a screenshot plus DOM dump and opens/comments a `canary`
-issue; on recovery it closes that issue.
+failure it uploads a screenshot plus DOM dump and opens/comments a single
+`canary` issue with one section per failing browser; on recovery it closes that
+issue.
+
+Chrome is driven by **Chrome for Testing** (`setup-chrome`), because branded
+Chrome 137+ ignores `--load-extension`. Chrome is loaded from the unpacked
+`build/chrome` directory, so the Chrome leg skips the zip-based link probe
+(`--skip-links`); the Firefox leg still checks the shipped links.
 
 Optional repository secrets:
 
@@ -215,12 +263,19 @@ How alerts reach you:
 Run it locally:
 
 ```bash
-web-ext build --overwrite-dest --artifacts-dir dist
 python3 -m pip install selenium
-xvfb-run -a python3 canary/canary.py dist/*.zip
+
+# Firefox (zip install)
+web-ext build --overwrite-dest --artifacts-dir dist
+xvfb-run -a python3 canary/canary.py dist/*.zip --browser firefox
+
+# Chrome (unpacked directory, Chrome for Testing)
+node scripts/build-chrome.mjs
+CHROME_PATH=/path/to/chrome-linux64/chrome \
+  xvfb-run -a python3 canary/canary.py --browser chrome --extension-dir build/chrome --skip-links
 ```
 
-Use `xvfb-run` (headed Firefox). Headless Firefox can render only one Short in
+Use `xvfb-run` (headed browsers). Headless Firefox can render only one Short in
 the feed, which makes the skip check inconclusive; the workflow uses Xvfb too.
 Add `--skip-links` to skip the external-link probe (useful offline).
 

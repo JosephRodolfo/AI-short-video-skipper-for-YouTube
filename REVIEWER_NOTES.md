@@ -1,5 +1,10 @@
 # Notes for AMO reviewers
 
+> This build targets Firefox. The same source also produces a Chrome/Edge build
+> (`node scripts/build-chrome.mjs`), which only drops the Firefox-only
+> `browser_specific_settings` block and adds `minimum_chrome_version`. No code
+> differs between the two packages.
+
 ## What the add-on does
 
 Unofficial add-on. It reads the AI disclosure that YouTube renders on a video

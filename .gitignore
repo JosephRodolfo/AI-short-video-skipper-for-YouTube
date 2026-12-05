@@ -1,5 +1,6 @@
 web-ext-artifacts/
 dist/
+build/
 canary/artifacts/
 canary/fix-output/
 *.xpi

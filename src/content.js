@@ -320,24 +320,28 @@
   }
 
   if (api && api.runtime && api.runtime.onMessage) {
-    api.runtime.onMessage.addListener((message) => {
-      if (!message) return undefined;
+    // sendResponse + "return true" is the only form both engines honour:
+    // Chrome ignores a listener's return value, Firefox accepts either.
+    api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (!message) return false;
 
       if (message.type === "YTAI_GET_STATUS") {
         try {
-          return Promise.resolve(buildStatus());
+          sendResponse(buildStatus());
         } catch {
-          return Promise.resolve(null);
+          sendResponse(null);
         }
+        return true;
       }
 
       if (message.type === "YTAI_CLEAR_HISTORY") {
         clearHistory();
         skippedVideoIds.clear();
-        return Promise.resolve({ ok: true });
+        sendResponse({ ok: true });
+        return true;
       }
 
-      return undefined;
+      return false;
     });
   }
 
