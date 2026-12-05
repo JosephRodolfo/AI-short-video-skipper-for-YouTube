@@ -149,7 +149,7 @@ If YouTube changes its DOM, edit `youtube.js`. If behaviour changes, edit
 ## Tests
 
 ```bash
-node --test tests/
+node --test tests/*.test.js
 ```
 
 The `ci` workflow runs these tests, syntax-checks every module, and runs
