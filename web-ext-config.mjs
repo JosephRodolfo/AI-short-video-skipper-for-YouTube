@@ -19,7 +19,9 @@ export default {
     "README.md",
     "PRIVACY.md",
     "REVIEWER_NOTES.md",
+    "AGENTS.md",
     "web-ext-config.mjs",
+    "web-ext-artifacts",
     "web-ext-artifacts/**",
   ],
 };

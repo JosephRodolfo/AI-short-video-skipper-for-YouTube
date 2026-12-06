@@ -2,6 +2,7 @@ web-ext-artifacts/
 dist/
 build/
 canary/artifacts/
+__pycache__/
 canary/fix-output/
 *.xpi
 .DS_Store
